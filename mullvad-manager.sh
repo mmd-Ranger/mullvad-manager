@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Mullvad Manager - Mullvad -> PasarGuard (Xray) WireGuard outbound generator
-# Usage: mullvad-manager
+# Mullvad Manager - WireGuard Mullvad baraye outbound PasarGuard (Xray)
+# Usage: mullvad-manager   (rooye server node, ba root)
 
 export LC_ALL=C
 API="https://api.mullvad.net/www/relays/all/"
 CRED="$HOME/.mullvad-manager.cred"
+WGDIR="${WGDIR:-/etc/wireguard}"
 PORT=51820
 COUNT=4      # tedad ping baraye har server
 BATCH=30     # tedad ping hamzaman
@@ -13,11 +14,13 @@ R=$'\e[31m'; G=$'\e[32m'; Y=$'\e[33m'; C=$'\e[36m'; N=$'\e[0m'
 die() { echo "${R}Error: $*${N}" >&2; exit 1; }
 ask() { read -r -p "$1" "$2" || die "input baste shod."; }
 
-for cmd in curl jq ping awk sort; do
-    command -v "$cmd" >/dev/null || die "$cmd nasb nist. -> apt install -y curl jq iputils-ping"
+[ "$(id -u)" -eq 0 ] || die "ba root ejra kon (sudo -i)."
+for cmd in curl jq ping awk sort wg wg-quick ip systemctl; do
+    command -v "$cmd" >/dev/null || die "$cmd nasb nist. -> apt install -y curl jq iputils-ping wireguard-tools iproute2"
 done
-
+mkdir -p "$WGDIR"
 TMP=$(mktemp -d) || die "mktemp failed"
+
 NS="mm$$"; WGIF="wgmm$$"
 NSDIR="/etc/netns/$NS"
 ns_down() {
@@ -39,7 +42,7 @@ ns_up() {  # $1=ip $2=publicKey
     ip link set "$WGIF" netns "$NS" &&
     ip -n "$NS" addr add "$a4" dev "$WGIF" &&
     ip -n "$NS" link set lo up &&
-    ip -n "$NS" link set "$WGIF" mtu 1380 up &&
+    ip -n "$NS" link set "$WGIF" mtu 1280 up &&
     ip -n "$NS" route add default dev "$WGIF" &&
     mkdir -p "$NSDIR" &&
     echo "nameserver 10.64.0.1" > "$NSDIR/resolv.conf"
@@ -127,43 +130,146 @@ speed_test() {
     echo "${G}#1 = behtarin emtiaz (sorat + paydari)${N}"
 }
 
-# ---------- 1) Account info ----------
-KEY=""; ADDR=""
-if [ -f "$CRED" ]; then
-    ask "Etelaat ghabli zakhire shode. Estefade konam? [Y/n]: " use
-    if [[ ! "$use" =~ ^[Nn] ]]; then
-        { read -r KEY; read -r ADDR; } < "$CRED"
-    fi
-fi
-
-if [ -z "$KEY" ] || [ -z "$ADDR" ]; then
-    echo "${C}--- Etelaat WireGuard Mullvad ---${N}"
+# ---------- key ----------
+read_new_key() {
     while :; do
         ask "Secret Key (PrivateKey): " KEY
         KEY="${KEY//[[:space:]]/}"
         [[ "$KEY" =~ ^[A-Za-z0-9+/]{43}=$ ]] && break
         echo "${R}Key dorost nist (bayad 44 character bashe).${N}"
     done
-    echo "Address ro az khat 'Address =' dar config Mullvad copy kon (IPv4,IPv6)."
     while :; do
-        ask "Address: " ADDR
-        ADDR="${ADDR//[[:space:]]/}"
-        [[ "$ADDR" =~ ^10\.[0-9]+\.[0-9]+\.[0-9]+(/32)?(,[0-9A-Fa-f:]+(/128)?)?$ ]] && break
-        echo "${R}Mesal: 10.69.24.12/32,fc00:bbbb:bbbb:bb01::6:180b/128${N}"
+        ask "Address (10.x.x.x): " ADDR
+        ADDR="${ADDR//[[:space:]]/}"; ADDR="${ADDR%%,*}"; ADDR="${ADDR%/32}"
+        [[ "$ADDR" =~ ^10\.[0-9]+\.[0-9]+\.[0-9]+$ ]] && break
+        echo "${R}Mesal: 10.64.199.109${N}"
     done
     (umask 077; printf '%s\n%s\n' "$KEY" "$ADDR" > "$CRED")
-fi
+}
 
-# ---------- 2) Server list ----------
-echo "${Y}Gereftan list server ha...${N}"
-curl -fsS --max-time 30 "$API" -o "$TMP/all.json" || die "API Mullvad javab nadad."
-jq -r '.[] | select(.type=="wireguard" and .active==true and .pubkey!=null)
-       | [.country_code, .country_name, .city_name, .hostname, .ipv4_addr_in, .pubkey] | @tsv' \
-    "$TMP/all.json" > "$TMP/relays.tsv" || die "Javab API ghabel khandan nist."
-[ -s "$TMP/relays.tsv" ] || die "Hich serveri peyda nashod."
+get_key() {
+    KEY=""; ADDR=""
+    if [ -f "$CRED" ]; then
+        { read -r KEY; read -r ADDR; } < "$CRED"
+        ADDR="${ADDR%%,*}"; ADDR="${ADDR%/32}"
+        ask "Key zakhire shode (Address $ADDR). Estefade konam? [Y/n]: " use
+        [[ "$use" =~ ^[Nn] ]] && KEY=""
+    fi
+    [ -n "$KEY" ] && [ -n "$ADDR" ] || read_new_key
+}
 
-awk -F'\t' '{n[$1]++; name[$1]=$2} END {for (c in n) printf "%s\t%s\t%d\n", name[c], c, n[c]}' \
-    "$TMP/relays.tsv" | sort > "$TMP/countries.tsv"
+# ---------- connections ----------
+conf_of() { echo "$WGDIR/$1.conf"; }
+field() { sed -n "s/^\(#OFF \)\{0,1\}$2 *= *//p" "$(conf_of "$1")" | head -n1; }
+tag_of() {
+    local t; t=$(sed -n 's/^# mullvad-manager tag=\([^ ]*\).*/\1/p' "$(conf_of "$1")")
+    [ -n "$t" ] || { t="${1#wg-}"; t="${t^^}"; }
+    echo "$t"
+}
+host_of() {
+    local h; h=$(sed -n 's/^# mullvad-manager .*host=\([^ ]*\).*/\1/p' "$(conf_of "$1")")
+    [ -n "$h" ] || h=$(field "$1" Endpoint)
+    echo "$h"
+}
+list_ifaces() {
+    local f
+    for f in "$WGDIR"/wg-*.conf; do
+        [ -e "$f" ] || continue
+        grep -qE '^# mullvad-manager|^PostUp = ip rule add oif %i table' "$f" && basename "$f" .conf
+    done
+}
+state_of() {
+    grep -q '^#OFF ' "$(conf_of "$1")" && { echo "GHAT"; return; }
+    systemctl is-active --quiet "wg-quick@$1" && echo "VASL" || echo "KHAMOOSH"
+}
+
+show_status() {
+    local ifc hs now n=0
+    now=$(date +%s)
+    printf "${G}%3s %-8s %-9s %-18s %s${N}\n" "#" "TAG" "VAZIAT" "SERVER" "HANDSHAKE"
+    for ifc in $(list_ifaces); do
+        n=$((n+1))
+        hs=$(wg show "$ifc" latest-handshakes 2>/dev/null | awk '{print $2; exit}')
+        if [ -n "$hs" ] && [ "$hs" -gt 0 ] 2>/dev/null; then hs="$((now-hs))s pish"; else hs="-"; fi
+        printf '%3d %-8s %-9s %-18s %s\n' "$n" "$(tag_of "$ifc")" "$(state_of "$ifc")" "$(host_of "$ifc")" "$hs"
+    done
+    [ "$n" -gt 0 ] || echo "Hanooz etesali nasakhti."
+}
+
+pick_iface() {  # natije: IFC
+    local all num
+    mapfile -t all < <(list_ifaces)
+    show_status
+    [ "${#all[@]}" -gt 0 ] || return 1
+    ask "Shomare etesal (Enter = bargasht): " num
+    [[ "$num" =~ ^[0-9]+$ ]] && (( 10#$num >= 1 && 10#$num <= ${#all[@]} )) || return 1
+    IFC="${all[$((10#$num-1))]}"
+}
+
+free_table() {
+    local t=100
+    while grep -qsE "^Table *= *$t\$" "$WGDIR"/*.conf; do t=$((t+1)); done
+    echo "$t"
+}
+
+write_conf() {  # $1=iface $2=tag $3=table  (KEY ADDR SEL_*)
+    (umask 077; cat > "$(conf_of "$1")" << CONF
+# mullvad-manager tag=$2 host=$SEL_HOST
+[Interface]
+PrivateKey = $KEY
+Address = $ADDR/32
+MTU = 1280
+Table = $3
+PostUp = ip rule add oif %i table $3
+PostUp = ip route replace default dev %i table $3
+PostDown = ip rule del oif %i table $3
+
+[Peer]
+PublicKey = $SEL_PUB
+Endpoint = $SEL_IP:$PORT
+AllowedIPs = 0.0.0.0/0
+PersistentKeepalive = 25
+CONF
+    )
+}
+
+# hot: interface pak nemishe, pas trafik az IP server birun nemire
+sync_conf() { wg syncconf "$1" <(wg-quick strip "$1"); }
+
+start_iface() {
+    systemctl enable "wg-quick@$1" >/dev/null 2>&1
+    systemctl restart "wg-quick@$1" && return 0
+    echo "${R}Service bala nayoomad:${N}"
+    journalctl -u "wg-quick@$1" -n 8 --no-pager 2>/dev/null
+    return 1
+}
+
+check_conn() {
+    echo "${Y}Check etesal...${N}"
+    sleep 2
+    curl -sS --max-time 10 --interface "$1" https://am.i.mullvad.net/connected ||
+        echo "${R}Javab nayoomad. Key/Address ro check kon.${N}"
+}
+
+print_json() {  # $1=iface $2=tag
+    echo "${C}===== In ro dar outbounds panel PasarGuard paste kon =====${N}"
+    printf '\n\n'
+    jq -n --arg tag "$2" --arg ifc "$1" \
+      '{protocol:"freedom", tag:$tag, settings:{}, streamSettings:{sockopt:{domainStrategy:"UseIPv4", interface:$ifc}}}'
+    printf '\n\n'
+}
+
+# ---------- server ----------
+fetch_relays() {
+    echo "${Y}Gereftan list server ha...${N}"
+    curl -fsS --max-time 30 "$API" -o "$TMP/all.json" || { echo "${R}API Mullvad javab nadad.${N}"; return 1; }
+    jq -r '.[] | select(.type=="wireguard" and .active==true and .pubkey!=null)
+           | [.country_code, .country_name, .city_name, .hostname, .ipv4_addr_in, .pubkey] | @tsv' \
+        "$TMP/all.json" > "$TMP/relays.tsv"
+    [ -s "$TMP/relays.tsv" ] || { echo "${R}Hich serveri peyda nashod.${N}"; return 1; }
+    awk -F'\t' '{n[$1]++; name[$1]=$2} END {for (c in n) printf "%s\t%s\t%d\n", name[c], c, n[c]}' \
+        "$TMP/relays.tsv" | sort > "$TMP/countries.tsv"
+}
 
 ping_one() {  # $1=index, baghie = city host ip pubkey
     local i=$1 city=$2 host=$3 ip=$4 pub=$5 out loss avg
@@ -173,73 +279,160 @@ ping_one() {  # $1=index, baghie = city host ip pubkey
     [ -n "$avg" ] && printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$loss" "$avg" "$city" "$host" "$ip" "$pub" > "$TMP/ping.$i"
 }
 
-while :; do
-    # ---------- 3) Location ----------
-    echo; echo "${C}Kodom location mikhay?${N}"
-    awk -F'\t' '{printf "%3d) %-22s [%s] %3d server\n", NR, $1, $2, $3}' "$TMP/countries.tsv"
-    ask "Shomare ya code keshvar (mesal: tr) | q = khoroj: " loc
-    loc="${loc,,}"
-    [ "$loc" = q ] && exit 0
-    if [[ "$loc" =~ ^[0-9]+$ ]]; then
-        CC=$(awk -F'\t' -v n="$((10#$loc))" 'NR==n {print $2}' "$TMP/countries.tsv")
-    else
-        CC=$(awk -F'\t' -v c="$loc" '$2==c {print $2}' "$TMP/countries.tsv")
-    fi
-    [ -n "$CC" ] || { echo "${R}Entekhab eshtebah.${N}"; continue; }
-
-    # ---------- 4) Ping ----------
-    echo "${Y}Dar hal ping gereftan...${N}"
-    rm -f "$TMP"/ping.*
-    i=0
-    while IFS=$'\t' read -r code _ city host ip pub; do
-        [ "$code" = "$CC" ] || continue
-        i=$((i+1))
-        ping_one "$i" "$city" "$host" "$ip" "$pub" &
-        (( i % BATCH == 0 )) && wait
-    done < "$TMP/relays.tsv"
-    wait
-
-    cat "$TMP"/ping.* 2>/dev/null | sort -t$'\t' -k1,1n -k2,2n > "$TMP/result.tsv"
-    [ -s "$TMP/result.tsv" ] || { echo "${R}Hich serveri javab nadad (shayad ICMP baste ast).${N}"; continue; }
-
-    echo; printf "${G}%3s  %-9s %-6s %-16s %s${N}\n" "#" "PING(ms)" "LOSS" "CITY" "SERVER"
-    awk -F'\t' '{printf "%3d  %-9s %-6s %-16s %s\n", NR, $2, $1"%", $3, $4}' "$TMP/result.tsv"
-    total=$(wc -l < "$TMP/result.tsv")
-    echo "Javab dadan: $total az $i server"
-
-    # ---------- 5) Select + output ----------
-    while :; do
-        ask "Shomare server [1 = behtarin] | t = test sorat | b = location digar | q = khoroj: " pick
-        pick="${pick:-1}"
-        [ "$pick" = q ] && exit 0
-        [ "$pick" = b ] && break
-        [ "$pick" = t ] && { speed_test; continue; }
-        [[ "$pick" =~ ^[0-9]+$ ]] && (( 10#$pick >= 1 && 10#$pick <= total )) && break
-        echo "${R}Entekhab eshtebah.${N}"
+warn_key_in_use() {
+    local ifc
+    for ifc in $(list_ifaces); do
+        [ "$(field "$ifc" PrivateKey)" = "$KEY" ] && [ "$(state_of "$ifc")" = VASL ] || continue
+        echo "${Y}Hoshdar: in key alan dar $(tag_of "$ifc") roshane. Test momkene lahze-i ghatesh kone.${N}"
+        ask "Edame bedam? [y/N]: " yn
+        [[ "$yn" =~ ^[Yy] ]]; return
     done
-    [ "$pick" = b ] && continue
+}
 
-    IFS=$'\t' read -r _ _ _ host ip pub < <(sed -n "$((10#$pick))p" "$TMP/result.tsv")
-    ask "Tag outbound [${CC^^}1]: " TAG
-    TAG="${TAG:-${CC^^}1}"
+choose_server() {  # natije: SEL_HOST SEL_IP SEL_PUB SEL_CC
+    local loc CC i code _c city host ip pub total pick
+    fetch_relays || return 1
+    while :; do
+        echo; echo "${C}Kodom location mikhay?${N}"
+        awk -F'\t' '{printf "%3d) %-22s [%s] %3d server\n", NR, $1, $2, $3}' "$TMP/countries.tsv"
+        ask "Shomare ya code keshvar (mesal: gb) | q = bargasht: " loc
+        loc="${loc,,}"
+        [ "$loc" = q ] && return 1
+        if [[ "$loc" =~ ^[0-9]+$ ]]; then
+            CC=$(awk -F'\t' -v n="$((10#$loc))" 'NR==n {print $2}' "$TMP/countries.tsv")
+        else
+            CC=$(awk -F'\t' -v c="$loc" '$2==c {print $2}' "$TMP/countries.tsv")
+        fi
+        [ -n "$CC" ] || { echo "${R}Entekhab eshtebah.${N}"; continue; }
 
-    echo; echo "${G}Server: $host${N}"
-    echo "${C}===== In ro dar outbounds panel PasarGuard paste kon =====${N}"
-    printf '\n\n'
-    KEY="$KEY" jq -n --arg tag "$TAG" --arg ep "$ip:$PORT" --arg pub "$pub" --arg addr "$ADDR" '
-    {
-      protocol: "wireguard",
-      tag: $tag,
-      settings: {
-        mtu: 1420,
-        peers: [ { endpoint: $ep, publicKey: $pub, allowedIPs: ["0.0.0.0/0", "::0/0"] } ],
-        address: ($addr | split(",") | map(
-            if test("/") then . elif test(":") then . + "/128" else . + "/32" end)),
-        reserved: [0, 0, 0],
-        secretKey: env.KEY,
-        noKernelTun: true
-      }
-    }'
-    printf '\n\n'
-    exit 0
+        echo "${Y}Dar hal ping gereftan...${N}"
+        rm -f "$TMP"/ping.*
+        i=0
+        while IFS=$'\t' read -r code _c city host ip pub; do
+            [ "$code" = "$CC" ] || continue
+            i=$((i+1))
+            ping_one "$i" "$city" "$host" "$ip" "$pub" &
+            (( i % BATCH == 0 )) && wait
+        done < "$TMP/relays.tsv"
+        wait
+        cat "$TMP"/ping.* 2>/dev/null | sort -t$'\t' -k1,1n -k2,2n > "$TMP/result.tsv"
+        [ -s "$TMP/result.tsv" ] || { echo "${R}Hich serveri javab nadad.${N}"; continue; }
+
+        echo; printf "${G}%3s  %-9s %-6s %-16s %s${N}\n" "#" "PING(ms)" "LOSS" "CITY" "SERVER"
+        awk -F'\t' '{printf "%3d  %-9s %-6s %-16s %s\n", NR, $2, $1"%", $3, $4}' "$TMP/result.tsv"
+        total=$(wc -l < "$TMP/result.tsv")
+
+        while :; do
+            ask "Shomare server [1 = behtarin] | t = test sorat | b = location digar | q = bargasht: " pick
+            pick="${pick:-1}"
+            [ "$pick" = q ] && return 1
+            [ "$pick" = b ] && break
+            [ "$pick" = t ] && { warn_key_in_use && speed_test; continue; }
+            [[ "$pick" =~ ^[0-9]+$ ]] && (( 10#$pick >= 1 && 10#$pick <= total )) && break
+            echo "${R}Entekhab eshtebah.${N}"
+        done
+        [ "$pick" = b ] && continue
+        IFS=$'\t' read -r _ _ _ SEL_HOST SEL_IP SEL_PUB < <(sed -n "$((10#$pick))p" "$TMP/result.tsv")
+        SEL_CC="$CC"
+        return 0
+    done
+}
+
+# ---------- actions ----------
+change_location() {  # $1=iface
+    local ifc=$1 tag table hot=0 off=0
+    tag=$(tag_of "$ifc"); table=$(field "$ifc" Table)
+    KEY=$(field "$ifc" PrivateKey); ADDR=$(field "$ifc" Address); ADDR="${ADDR%%,*}"; ADDR="${ADDR%/32}"
+    choose_server || return
+    [[ "$table" =~ ^[0-9]+$ ]] || table=$(free_table)
+    # file haye dasti ghadimi bayad kamel restart beshan
+    grep -q '^# mullvad-manager' "$(conf_of "$ifc")" && ip link show "$ifc" >/dev/null 2>&1 && hot=1
+    if [ "$hot" = 1 ]; then
+        write_conf "$ifc" "$tag" "$table"
+        sync_conf "$ifc" && ip route replace default dev "$ifc" table "$table" || return
+        systemctl enable "wg-quick@$ifc" >/dev/null 2>&1
+    else
+        systemctl stop "wg-quick@$ifc" 2>/dev/null
+        write_conf "$ifc" "$tag" "$table"
+        start_iface "$ifc" || return
+    fi
+    echo "${G}$tag -> $SEL_HOST${N}"
+    check_conn "$ifc"
+    echo; echo "Outbound panel hamoon ghabliye, lazem nist avaz koni."
+}
+
+new_conn() {
+    local tag ifc other
+    ask "Esm (tag) outbound, mesal GB1: " tag
+    [[ "$tag" =~ ^[A-Za-z0-9_-]{1,12}$ ]] || { echo "${R}Faghat horoof/adad, hadaksar 12.${N}"; return; }
+    ifc="wg-${tag,,}"
+    if [ -f "$(conf_of "$ifc")" ]; then
+        list_ifaces | grep -qx "$ifc" || { echo "${R}$(conf_of "$ifc") male in barname nist.${N}"; return; }
+        echo "${Y}$tag az ghabl hast, faghat server esh avaz mishe.${N}"
+        change_location "$ifc"; print_json "$ifc" "$(tag_of "$ifc")"; return
+    fi
+    get_key
+    for other in $(list_ifaces); do
+        [ "$(field "$other" PrivateKey)" = "$KEY" ] || continue
+        echo "${Y}Hoshdar: in key dar $(tag_of "$other") ham estefade shode. Key joda behtare.${N}"
+        ask "Ba hamin key edame bedam? [y/N]: " yn
+        [[ "$yn" =~ ^[Yy] ]] || read_new_key
+        break
+    done
+    choose_server || return
+    write_conf "$ifc" "$tag" "$(free_table)"
+    if ! start_iface "$ifc"; then
+        systemctl disable "wg-quick@$ifc" >/dev/null 2>&1; rm -f "$(conf_of "$ifc")"; return
+    fi
+    check_conn "$ifc"
+    echo; echo "${G}Server: $SEL_HOST | Interface: $ifc${N}"
+    print_json "$ifc" "$tag"
+}
+
+toggle_conn() {
+    pick_iface || return
+    local conf; conf=$(conf_of "$IFC")
+    if grep -q '^#OFF ' "$conf"; then
+        sed -i 's/^#OFF //' "$conf"
+        if ip link show "$IFC" >/dev/null 2>&1; then sync_conf "$IFC"; else start_iface "$IFC"; fi
+        echo "${G}$(tag_of "$IFC") vasl shod.${N}"
+        check_conn "$IFC"
+    else
+        # peer hazf mishe vali interface mimoone: internet in outbound ghat, bedoone leak
+        sed -i '/^\[Peer\]/,$ s/^/#OFF /' "$conf"
+        if ip link show "$IFC" >/dev/null 2>&1; then sync_conf "$IFC"; else start_iface "$IFC"; fi
+        echo "${Y}$(tag_of "$IFC") ghat shod. Karbaran in outbound internet nadaran ta dobare vasl koni.${N}"
+    fi
+}
+
+delete_conn() {
+    pick_iface || return
+    echo "${R}Aval outbound $(tag_of "$IFC") ro az panel pak kon, vagarna trafik momkene ba IP khod server bere.${N}"
+    ask "Pak konam? [y/N]: " yn
+    [[ "$yn" =~ ^[Yy] ]] || return
+    systemctl disable --now "wg-quick@$IFC" >/dev/null 2>&1
+    rm -f "$(conf_of "$IFC")"
+    echo "${G}Pak shod.${N}"
+}
+
+# ---------- menu ----------
+while :; do
+    echo; echo "${C}===== Mullvad Manager =====${N}"
+    echo "1) Etesal jadid"
+    echo "2) Taghir location"
+    echo "3) Ghat / Vasl"
+    echo "4) Hazf"
+    echo "5) Vaziat etesal ha"
+    echo "0) Khoroj"
+    ask "Entekhab: " m
+    case "$m" in
+        1) new_conn ;;
+        2) pick_iface && change_location "$IFC" ;;
+        3) toggle_conn ;;
+        4) delete_conn ;;
+        5) show_status
+           for i in $(list_ifaces); do print_json "$i" "$(tag_of "$i")"; done ;;
+        0) exit 0 ;;
+        *) echo "${R}Entekhab eshtebah.${N}" ;;
+    esac
 done
