@@ -18,7 +18,66 @@ for cmd in curl jq ping awk sort; do
 done
 
 TMP=$(mktemp -d) || die "mktemp failed"
-trap 'rm -rf "$TMP"' EXIT
+NS="mm$$"; WGIF="wgmm$$"
+NSDIR="/etc/netns/$NS"
+ns_down() {
+    ip netns del "$NS" 2>/dev/null
+    ip link del "$WGIF" 2>/dev/null
+    rm -rf "$NSDIR"
+}
+trap 'ns_down; rm -rf "$TMP"' EXIT
+trap 'exit 130' INT TERM
+
+# tunnel movaghat dar namespace joda (route server dast nemikhore)
+ns_up() {  # $1=ip $2=publicKey
+    local a4="${ADDR%%,*}"
+    a4="${a4%/*}/32"
+    ns_down
+    ip netns add "$NS" &&
+    ip link add "$WGIF" type wireguard &&
+    wg set "$WGIF" private-key <(printf '%s\n' "$KEY") peer "$2" endpoint "$1:$PORT" allowed-ips 0.0.0.0/0 &&
+    ip link set "$WGIF" netns "$NS" &&
+    ip -n "$NS" addr add "$a4" dev "$WGIF" &&
+    ip -n "$NS" link set lo up &&
+    ip -n "$NS" link set "$WGIF" mtu 1380 up &&
+    ip -n "$NS" route add default dev "$WGIF" &&
+    mkdir -p "$NSDIR" &&
+    echo "nameserver 10.64.0.1" > "$NSDIR/resolv.conf"
+}
+
+speed_test() {  # 5 server behtarin az nazar ping
+    [ "$(id -u)" -eq 0 ] || { echo "${R}Test sorat root mikhad.${N}"; return 1; }
+    command -v wg >/dev/null && command -v ip >/dev/null ||
+        { echo "${R}apt install -y wireguard-tools iproute2${N}"; return 1; }
+    local n=0 loss avg city host ip pub out code speed delay mbps
+    : > "$TMP/speed.tsv"
+    echo "${Y}Test sorat (ta 5 server, hodud 1 daghighe)...${N}"
+    while IFS=$'\t' read -r loss avg city host ip pub; do
+        n=$((n+1)); mbps=0; delay="-"
+        printf '  %s ... ' "$host"
+        if ns_up "$ip" "$pub" 2>"$TMP/ns.err"; then
+            out=$(ip netns exec "$NS" curl -4 -s -o /dev/null --connect-timeout 4 --max-time 8 \
+                  -w '%{http_code} %{speed_download} %{time_connect} %{time_namelookup}' \
+                  "https://speed.cloudflare.com/__down?bytes=10000000" </dev/null)
+            read -r code speed delay <<< "$(echo "$out" | awk '{printf "%s %.1f %.0f", $1, $2*8/1000000, ($3-$4)*1000}')"
+            if [ "$code" = 200 ]; then mbps=$speed; else delay="-"; fi
+        else
+            echo; echo "${R}Sakht tunnel nashod: $(head -n1 "$TMP/ns.err")${N}"
+            ns_down; return 1
+        fi
+        ns_down
+        [ "$mbps" = 0 ] && echo "FAIL" || echo "$mbps Mbps"
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$mbps" "$delay" "$loss" "$avg" "$city" "$host" "$ip" "$pub" >> "$TMP/speed.tsv"
+    done < <(head -n 5 "$TMP/result.tsv")
+
+    awk -F'\t' '$1>0 {ok=1} END {exit !ok}' "$TMP/speed.tsv" ||
+        { echo "${R}Hich test sorati javab nadad. Key/Address ro check kon.${N}"; return 1; }
+    sort -t$'\t' -k1,1nr -k4,4n "$TMP/speed.tsv" > "$TMP/sorted.tsv"
+    cut -f3- "$TMP/sorted.tsv" > "$TMP/result.tsv"
+    total=$(wc -l < "$TMP/result.tsv")
+    echo; printf "${G}%3s  %-11s %-9s %-9s %-6s %s${N}\n" "#" "SPEED(Mbps)" "DELAY(ms)" "PING(ms)" "LOSS" "SERVER"
+    awk -F'\t' '{printf "%3d  %-11s %-9s %-9s %-6s %s\n", NR, $1, $2, $4, $3"%", $6}' "$TMP/sorted.tsv"
+}
 
 # ---------- 1) Account info ----------
 KEY=""; ADDR=""
@@ -102,10 +161,11 @@ while :; do
 
     # ---------- 5) Select + output ----------
     while :; do
-        ask "Shomare server [1 = behtarin] | b = location digar | q = khoroj: " pick
+        ask "Shomare server [1 = behtarin] | t = test sorat | b = location digar | q = khoroj: " pick
         pick="${pick:-1}"
         [ "$pick" = q ] && exit 0
         [ "$pick" = b ] && break
+        [ "$pick" = t ] && { speed_test; continue; }
         [[ "$pick" =~ ^[0-9]+$ ]] && (( 10#$pick >= 1 && 10#$pick <= total )) && break
         echo "${R}Entekhab eshtebah.${N}"
     done
