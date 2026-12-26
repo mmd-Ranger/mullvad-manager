@@ -29,4 +29,6 @@ trap 'rm -f "$tmp"' EXIT
 curl -fsSL "$URL" -o "$tmp"
 bash -n "$tmp"
 install -m 755 "$tmp" "$BIN"
-echo "Nasb shod. Baraye ejra benevis: mullvad-manager"
+echo "Nasb shod. Dar hal ejra... (dafe bad: mullvad-manager)"
+rm -f "$tmp"
+exec "$BIN"
